@@ -1,0 +1,108 @@
+-- Enable UUID extension
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+-- 1. ORGANIZER PROFILES & CREDITS
+CREATE TABLE public.profiles (
+  id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  full_name TEXT,
+  company_name TEXT,
+  credits_balance INTEGER NOT NULL DEFAULT 50 CHECK (credits_balance >= 0),
+  plan_tier TEXT NOT NULL DEFAULT 'starter' CHECK (plan_tier IN ('starter', 'pro', 'enterprise')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 2. EVENTS (Each event generates a unique /booth/[slug] URL)
+CREATE TABLE public.events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organizer_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  event_date DATE,
+  frame_overlay_url TEXT,       -- Transparent PNG overlay URL
+  kiosk_pin TEXT DEFAULT '1234', -- PIN to exit kiosk mode back to dashboard
+  require_email BOOLEAN NOT NULL DEFAULT FALSE,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3. PROMPT TEMPLATES (Reusable AI styles per organizer)
+CREATE TABLE public.prompt_templates (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organizer_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,              -- e.g., "90s Yearbook", "Cyberpunk Neon"
+  prompt_text TEXT NOT NULL,       -- Detailed generation instructions
+  negative_prompt TEXT DEFAULT 'blurry, distorted face, extra limbs, low quality',
+  thumbnail_url TEXT,              -- Preview image shown on the guest booth screen
+  aspect_ratio TEXT NOT NULL DEFAULT '3:4' CHECK (aspect_ratio IN ('1:1', '3:4', '4:3', '9:16')),
+  strength NUMERIC(3,2) NOT NULL DEFAULT 0.65 CHECK (strength BETWEEN 0.10 AND 1.00),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 4. EVENT <-> PROMPTS JUNCTION (Assigns & orders prompts for a specific event)
+CREATE TABLE public.event_prompts (
+  event_id UUID NOT NULL REFERENCES public.events(id) ON DELETE CASCADE,
+  prompt_id UUID NOT NULL REFERENCES public.prompt_templates(id) ON DELETE CASCADE,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (event_id, prompt_id)
+);
+
+-- 5. PHOTO SESSIONS (Gallery & generation tracking)
+CREATE TABLE public.sessions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id UUID NOT NULL REFERENCES public.events(id) ON DELETE CASCADE,
+  prompt_id UUID REFERENCES public.prompt_templates(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'processing' CHECK (status IN ('processing', 'completed', 'failed')),
+  raw_image_url TEXT NOT NULL,
+  generated_image_url TEXT,
+  final_composited_url TEXT,       -- AI output + transparent frame overlay
+  guest_email TEXT,
+  is_hidden BOOLEAN NOT NULL DEFAULT FALSE, -- For live gallery moderation
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- INDEXES FOR FAST DASHBOARD & BOOTH QUERIES
+CREATE INDEX idx_events_organizer ON public.events(organizer_id);
+CREATE INDEX idx_events_slug ON public.events(slug);
+CREATE INDEX idx_sessions_event_created ON public.sessions(event_id, created_at DESC);
+CREATE INDEX idx_sessions_status ON public.sessions(status);
+
+-- ROW-LEVEL SECURITY (RLS)
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.prompt_templates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.event_prompts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sessions ENABLE ROW LEVEL SECURITY;
+
+-- Organizer Policies (Full control over own data)
+CREATE POLICY "Organizers manage own profile" ON public.profiles
+  FOR ALL USING (auth.uid() = id);
+
+CREATE POLICY "Organizers manage own events" ON public.events
+  FOR ALL USING (auth.uid() = organizer_id);
+
+CREATE POLICY "Organizers manage own prompts" ON public.prompt_templates
+  FOR ALL USING (auth.uid() = organizer_id);
+
+CREATE POLICY "Organizers manage own event_prompts" ON public.event_prompts
+  FOR ALL USING (
+    EXISTS (SELECT 1 FROM public.events e WHERE e.id = event_id AND e.organizer_id = auth.uid())
+  );
+
+CREATE POLICY "Organizers manage event sessions" ON public.sessions
+  FOR ALL USING (
+    EXISTS (SELECT 1 FROM public.events e WHERE e.id = event_id AND e.organizer_id = auth.uid())
+  );
+
+-- Public Kiosk / Guest Policies (Read active events & view/create sessions)
+CREATE POLICY "Public can view active events" ON public.events
+  FOR SELECT USING (is_active = TRUE);
+
+CREATE POLICY "Public can view event prompts" ON public.prompt_templates
+  FOR SELECT USING (TRUE);
+
+CREATE POLICY "Public can view event prompt links" ON public.event_prompts
+  FOR SELECT USING (TRUE);
+
+CREATE POLICY "Public can view non-hidden completed sessions" ON public.sessions
+  FOR SELECT USING (is_hidden = FALSE);
